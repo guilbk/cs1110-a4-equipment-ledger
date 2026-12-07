@@ -3,10 +3,12 @@
 #include <cstdint>
 #include <istream>
 #include <iterator>
+#include <map>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace inventory {
@@ -263,6 +265,39 @@ void strip_carriage_return(std::string& line) {
     }
 }
 
+using StockMap = std::map<std::pair<std::string, std::string>, std::int64_t>;
+
+std::int64_t stock_of(const StockMap& stock, const std::string& warehouse, const std::string& sku) {
+    const auto found = stock.find({warehouse, sku});
+    return found == stock.end() ? 0 : found->second;
+}
+
+void apply_event(StockMap& stock, const Event& event, std::int64_t max_stock, std::size_t line_number) {
+    const std::string action =
+        "event " + event.id + ": cannot " + event.op + " " + std::to_string(event.qty) + " " + event.sku;
+    if (event.op != "RECEIVE") {
+        const std::int64_t available = stock_of(stock, event.from, event.sku);
+        if (available < event.qty) {
+            fail_at(line_number, action + " from " + event.from + ": only "
+                                     + std::to_string(available) + " in stock");
+        }
+    }
+    if (event.op != "ISSUE") {
+        const std::int64_t current = stock_of(stock, event.to, event.sku);
+        if (current > max_stock - event.qty) {
+            fail_at(line_number, action + " to " + event.to + ": it already has "
+                                     + std::to_string(current) + " and max_stock is "
+                                     + std::to_string(max_stock));
+        }
+    }
+    if (event.op != "RECEIVE") {
+        stock[{event.from, event.sku}] -= event.qty;
+    }
+    if (event.op != "ISSUE") {
+        stock[{event.to, event.sku}] += event.qty;
+    }
+}
+
 }  // namespace
 
 Config read_config(std::istream& input) {
@@ -273,7 +308,7 @@ Config read_config(std::istream& input) {
     return ConfigParser(text).parse();
 }
 
-Report replay(std::istream& csv, const Config&) {
+Report replay(std::istream& csv, const Config& config) {
     std::string line;
     if (!std::getline(csv, line)) {
         fail_at(1, "missing header, expected " + std::string(journal_header));
@@ -282,16 +317,26 @@ Report replay(std::istream& csv, const Config&) {
     if (line != journal_header) {
         fail_at(1, "header must be exactly " + std::string(journal_header));
     }
+    StockMap stock;
+    Report report;
     std::size_t line_number = 1;
     while (std::getline(csv, line)) {
         ++line_number;
         strip_carriage_return(line);
-        parse_event(line, line_number);
+        const Event event = parse_event(line, line_number);
+        apply_event(stock, event, config.max_stock, line_number);
+        ++report.applied;
     }
     if (csv.bad()) {
         throw std::runtime_error("cannot read the journal");
     }
-    return Report{};
+    for (const auto& [key, qty] : stock) {
+        if (qty > 0) {
+            report.stock.push_back(StockEntry{key.first, key.second, qty});
+            report.total_units += qty;
+        }
+    }
+    return report;
 }
 
 std::string render_json(const Report&) {

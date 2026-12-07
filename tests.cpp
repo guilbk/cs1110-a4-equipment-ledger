@@ -219,6 +219,98 @@ void accepts_name_and_quantity_limits() {
     require_contains(replay_error(header + "E1,RECEIVE,SCOPE,," + name33 + ",1\n", 5), "invalid to");
 }
 
+void require_entry(const inventory::StockEntry& entry, const std::string& warehouse,
+                   const std::string& sku, std::int64_t qty) {
+    require(entry.warehouse == warehouse && entry.sku == sku && entry.qty == qty,
+            "expected " + warehouse + "/" + sku + "=" + std::to_string(qty) + ", got " + entry.warehouse
+                + "/" + entry.sku + "=" + std::to_string(entry.qty));
+}
+
+void accepts_exact_limit() {
+    const auto report = replay_text(header
+                                        + "E1,RECEIVE,SCOPE,,LAB_A,7\n"
+                                          "E2,RECEIVE,SCOPE,,LAB_A,3\n"
+                                          "E3,RECEIVE,SCOPE,,LAB_B,10\n"
+                                          "E4,ISSUE,SCOPE,LAB_A,,4\n"
+                                          "E5,MOVE,SCOPE,LAB_B,LAB_A,4\n"
+                                          "E6,RECEIVE,METER,,LAB_A,10\n",
+                                    10);
+    require(report.applied == 6, "expected six applied events");
+    require(report.stock.size() == 3, "expected three stock entries");
+    require_entry(report.stock[0], "LAB_A", "METER", 10);
+    require_entry(report.stock[1], "LAB_A", "SCOPE", 10);
+    require_entry(report.stock[2], "LAB_B", "SCOPE", 6);
+    require(report.total_units == 26, "expected 26 units");
+}
+
+void rejects_receive_over_limit() {
+    const std::string message =
+        replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,8\nE2,RECEIVE,SCOPE,,LAB_A,3\n", 10);
+    require_contains(message, "line 3: event E2");
+    require_contains(message, "max_stock is 10");
+    require_contains(replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,11\n", 10), "line 2: event E1");
+}
+
+void rejects_move_over_destination_limit() {
+    const std::string message = replay_error(header
+                                                 + "E1,RECEIVE,SCOPE,,LAB_A,5\n"
+                                                   "E2,RECEIVE,SCOPE,,LAB_B,9\n"
+                                                   "E3,MOVE,SCOPE,LAB_A,LAB_B,2\n",
+                                             10);
+    require_contains(message, "line 4: event E3");
+    require_contains(message, "to LAB_B: it already has 9");
+}
+
+void rejects_move_beyond_source_stock() {
+    const std::string message =
+        replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,2\nE2,MOVE,SCOPE,LAB_A,LAB_B,3\n", 10);
+    require_contains(message, "line 3: event E2");
+    require_contains(message, "from LAB_A: only 2 in stock");
+}
+
+void rejects_issue_beyond_stock() {
+    const std::string message =
+        replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,2\nE2,ISSUE,SCOPE,LAB_A,,3\n", 10);
+    require_contains(message, "line 3: event E2");
+    require_contains(message, "only 2 in stock");
+    require_contains(replay_error(header + "E1,ISSUE,SCOPE,LAB_A,,1\n", 10), "only 0 in stock");
+    require_contains(replay_error(header + "E1,RECEIVE,METER,,LAB_A,5\nE2,ISSUE,SCOPE,LAB_A,,1\n", 10),
+                     "only 0 in stock");
+}
+
+void sorts_by_warehouse_then_sku() {
+    const auto report = replay_text(header
+                                        + "E1,RECEIVE,SCOPE,,LAB_B,1\n"
+                                          "E2,RECEIVE,SCOPE,,LAB_A,2\n"
+                                          "E3,RECEIVE,METER,,LAB_A,3\n"
+                                          "E4,RECEIVE,_TAG,,LAB_A,4\n"
+                                          "E5,RECEIVE,CABLE_2,,LAB_A,5\n"
+                                          "E6,RECEIVE,CABLE_10,,LAB_A,6\n"
+                                          "E7,RECEIVE,9V,,LAB_A,7\n",
+                                    10);
+    require(report.stock.size() == 7, "expected seven stock entries");
+    require_entry(report.stock[0], "LAB_A", "9V", 7);
+    require_entry(report.stock[1], "LAB_A", "CABLE_10", 6);
+    require_entry(report.stock[2], "LAB_A", "CABLE_2", 5);
+    require_entry(report.stock[3], "LAB_A", "METER", 3);
+    require_entry(report.stock[4], "LAB_A", "SCOPE", 2);
+    require_entry(report.stock[5], "LAB_A", "_TAG", 4);
+    require_entry(report.stock[6], "LAB_B", "SCOPE", 1);
+}
+
+void omits_empty_stock() {
+    const auto report = replay_text(header
+                                        + "E1,RECEIVE,SCOPE,,LAB_A,3\n"
+                                          "E2,MOVE,SCOPE,LAB_A,LAB_B,3\n"
+                                          "E3,RECEIVE,METER,,LAB_A,1\n"
+                                          "E4,ISSUE,METER,LAB_A,,1\n",
+                                    10);
+    require(report.applied == 4, "expected four applied events");
+    require(report.stock.size() == 1, "expected only LAB_B SCOPE");
+    require_entry(report.stock[0], "LAB_B", "SCOPE", 3);
+    require(report.total_units == 3, "expected three units");
+}
+
 void repeats_do_not_apply_twice() {
     std::istringstream journal(
         "event_id,op,sku,from,to,qty\r\n"
@@ -253,6 +345,13 @@ int main() {
         {"record errors name the event id", error_names_event_id},
         {"line numbers count physical CRLF lines", counts_physical_lines_with_crlf},
         {"names up to 32 chars and qty up to 1e9", accepts_name_and_quantity_limits},
+        {"stock may reach exactly max_stock", accepts_exact_limit},
+        {"RECEIVE over max_stock is rejected", rejects_receive_over_limit},
+        {"MOVE over destination limit is rejected", rejects_move_over_destination_limit},
+        {"MOVE beyond source stock is rejected", rejects_move_beyond_source_stock},
+        {"ISSUE beyond stock is rejected", rejects_issue_beyond_stock},
+        {"stock sorted by warehouse then SKU", sorts_by_warehouse_then_sku},
+        {"zero stock is left out of the report", omits_empty_stock},
         {"repeated events applied once", repeats_do_not_apply_twice},
     };
     int failed = 0;
