@@ -327,6 +327,90 @@ void repeats_do_not_apply_twice() {
             "expected one SCOPE at LAB_A");
 }
 
+void repeat_skipped_after_state_change() {
+    const auto report = replay_text(header
+                                        + "E1,RECEIVE,SCOPE,,LAB_A,5\n"
+                                          "E2,ISSUE,SCOPE,LAB_A,,5\n"
+                                          "E1,RECEIVE,SCOPE,,LAB_A,5\n"
+                                          "E2,ISSUE,SCOPE,LAB_A,,5\n"
+                                          "E3,RECEIVE,SCOPE,,LAB_A,10\n"
+                                          "E1,RECEIVE,SCOPE,,LAB_A,5\n"
+                                          "E3,RECEIVE,SCOPE,,LAB_A,10\n",
+                                    10);
+    require(report.applied == 3, "expected three applied events");
+    require(report.duplicates == 4, "expected four duplicates");
+    require(report.stock.size() == 1, "expected one stock entry");
+    require_entry(report.stock[0], "LAB_A", "SCOPE", 10);
+    require(report.total_units == 10, "expected ten units");
+}
+
+void replays_example_journal() {
+    const auto report = replay_text(
+        "event_id,op,sku,from,to,qty\n"
+        "E01,RECEIVE,SCOPE,,LAB_A,6\n"
+        "E02,MOVE,SCOPE,LAB_A,LAB_B,4\n"
+        "E03,ISSUE,SCOPE,LAB_B,,3\n"
+        "E02,MOVE,SCOPE,LAB_A,LAB_B,4\n"
+        "E04,RECEIVE,METER,,LAB_A,2\n",
+        10);
+    require(report.applied == 4 && report.duplicates == 1 && report.total_units == 5,
+            "expected applied 4, duplicates 1, total 5");
+    require(report.stock.size() == 3, "expected three stock entries");
+    require_entry(report.stock[0], "LAB_A", "METER", 2);
+    require_entry(report.stock[1], "LAB_A", "SCOPE", 2);
+    require_entry(report.stock[2], "LAB_B", "SCOPE", 1);
+}
+
+void rejects_example_conflict() {
+    const std::string message = replay_error(
+        "event_id,op,sku,from,to,qty\n"
+        "E01,RECEIVE,SCOPE,,LAB_A,6\n"
+        "E02,MOVE,SCOPE,LAB_A,LAB_B,4\n"
+        "E02,MOVE,SCOPE,LAB_A,LAB_B,3\n",
+        10);
+    require_contains(message, "line 4: event E02: conflicts with line 3");
+    require_contains(message, "qty \"4\" vs \"3\"");
+}
+
+void any_changed_field_is_a_conflict() {
+    const std::string start = header + "E0,RECEIVE,SCOPE,,LAB_A,5\nE1,MOVE,SCOPE,LAB_A,LAB_B,2\n";
+    const struct {
+        const char* repeat;
+        const char* field;
+    } cases[] = {
+        {"E1,ISSUE,SCOPE,LAB_A,,2", "op"},
+        {"E1,MOVE,METER,LAB_A,LAB_B,2", "sku"},
+        {"E1,MOVE,SCOPE,LAB_C,LAB_B,2", "from"},
+        {"E1,MOVE,SCOPE,LAB_A,LAB_C,2", "to"},
+        {"E1,MOVE,SCOPE,LAB_A,LAB_B,1", "qty"},
+    };
+    for (const auto& c : cases) {
+        const std::string message = replay_error(start + c.repeat + "\n", 10);
+        require_contains(message, "line 4: event E1: conflicts with line 3");
+        require_contains(message, std::string("(") + c.field + " ");
+    }
+}
+
+void conflict_is_checked_before_feasibility() {
+    const std::string message =
+        replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,5\nE1,RECEIVE,SCOPE,,LAB_A,9\n", 10);
+    require_contains(message, "line 3: event E1: conflicts with line 2");
+}
+
+void format_is_checked_before_repeat() {
+    require_contains(replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,5\nE1,RECEIVE,SCOPE,,LAB_A,05\n", 10),
+                     "line 3: event E1: invalid qty \"05\"");
+    require_contains(replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,5\nE1,RECEIVE,SCOPE,,LAB_A,5,\n", 10),
+                     "line 3: expected 6 fields");
+}
+
+void same_fields_with_new_id_apply_again() {
+    const auto report =
+        replay_text(header + "E1,RECEIVE,SCOPE,,LAB_A,2\nE2,RECEIVE,SCOPE,,LAB_A,2\n", 10);
+    require(report.applied == 2 && report.duplicates == 0, "different IDs are different events");
+    require_entry(report.stock[0], "LAB_A", "SCOPE", 4);
+}
+
 }  // namespace
 
 int main() {
@@ -353,6 +437,13 @@ int main() {
         {"stock sorted by warehouse then SKU", sorts_by_warehouse_then_sku},
         {"zero stock is left out of the report", omits_empty_stock},
         {"repeated events applied once", repeats_do_not_apply_twice},
+        {"repeat is skipped after state change", repeat_skipped_after_state_change},
+        {"example journal gives expected stock", replays_example_journal},
+        {"example conflict is rejected with ID and line", rejects_example_conflict},
+        {"any changed field makes a conflict", any_changed_field_is_a_conflict},
+        {"conflict is checked before feasibility", conflict_is_checked_before_feasibility},
+        {"format is checked before repeat", format_is_checked_before_repeat},
+        {"same fields with a new ID apply again", same_fields_with_new_id_apply_again},
     };
     int failed = 0;
     for (const auto& test : tests) {

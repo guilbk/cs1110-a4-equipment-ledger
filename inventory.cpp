@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -265,6 +266,33 @@ void strip_carriage_return(std::string& line) {
     }
 }
 
+struct SeenEvent {
+    Event event;
+    std::size_t line_number = 0;
+};
+
+std::string first_difference(const Event& first, const Event& repeat) {
+    const auto describe = [](const char* field, const std::string& was, const std::string& now) {
+        return std::string(field) + " " + in_quotes(was) + " vs " + in_quotes(now);
+    };
+    if (first.op != repeat.op) {
+        return describe("op", first.op, repeat.op);
+    }
+    if (first.sku != repeat.sku) {
+        return describe("sku", first.sku, repeat.sku);
+    }
+    if (first.from != repeat.from) {
+        return describe("from", first.from, repeat.from);
+    }
+    if (first.to != repeat.to) {
+        return describe("to", first.to, repeat.to);
+    }
+    if (first.qty != repeat.qty) {
+        return describe("qty", std::to_string(first.qty), std::to_string(repeat.qty));
+    }
+    return {};
+}
+
 using StockMap = std::map<std::pair<std::string, std::string>, std::int64_t>;
 
 std::int64_t stock_of(const StockMap& stock, const std::string& warehouse, const std::string& sku) {
@@ -318,14 +346,28 @@ Report replay(std::istream& csv, const Config& config) {
         fail_at(1, "header must be exactly " + std::string(journal_header));
     }
     StockMap stock;
+    std::unordered_map<std::string, SeenEvent> seen;
     Report report;
     std::size_t line_number = 1;
     while (std::getline(csv, line)) {
         ++line_number;
         strip_carriage_return(line);
-        const Event event = parse_event(line, line_number);
+        Event event = parse_event(line, line_number);
+        const auto previous = seen.find(event.id);
+        if (previous != seen.end()) {
+            const std::string difference = first_difference(previous->second.event, event);
+            if (!difference.empty()) {
+                fail_at(line_number, "event " + event.id + ": conflicts with line "
+                                         + std::to_string(previous->second.line_number) + " ("
+                                         + difference + ")");
+            }
+            ++report.duplicates;
+            continue;
+        }
         apply_event(stock, event, config.max_stock, line_number);
         ++report.applied;
+        const std::string id = event.id;
+        seen.emplace(id, SeenEvent{std::move(event), line_number});
     }
     if (csv.bad()) {
         throw std::runtime_error("cannot read the journal");
