@@ -411,6 +411,17 @@ void same_fields_with_new_id_apply_again() {
     require_entry(report.stock[0], "LAB_A", "SCOPE", 4);
 }
 
+void total_goes_beyond_32_bits() {
+    const auto report = replay_text(header
+                                        + "E1,RECEIVE,SCOPE,,LAB_A,1000000000\n"
+                                          "E2,RECEIVE,METER,,LAB_A,1000000000\n"
+                                          "E3,RECEIVE,SCOPE,,LAB_B,1000000000\n",
+                                    1000000000);
+    require(report.stock.size() == 3, "expected three stock entries");
+    require(report.total_units == 3000000000LL,
+            "expected 3000000000 units, got " + std::to_string(report.total_units));
+}
+
 }  // namespace
 
 int main() {
@@ -444,6 +455,7 @@ int main() {
         {"conflict is checked before feasibility", conflict_is_checked_before_feasibility},
         {"format is checked before repeat", format_is_checked_before_repeat},
         {"same fields with a new ID apply again", same_fields_with_new_id_apply_again},
+        {"total of three billions fits in 64 bits", total_goes_beyond_32_bits},
     };
     int failed = 0;
     for (const auto& test : tests) {
