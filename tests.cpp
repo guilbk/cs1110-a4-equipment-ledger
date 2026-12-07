@@ -422,6 +422,60 @@ void total_goes_beyond_32_bits() {
             "expected 3000000000 units, got " + std::to_string(report.total_units));
 }
 
+const std::string example_journal =
+    "event_id,op,sku,from,to,qty\n"
+    "E01,RECEIVE,SCOPE,,LAB_A,6\n"
+    "E02,MOVE,SCOPE,LAB_A,LAB_B,4\n"
+    "E03,ISSUE,SCOPE,LAB_B,,3\n"
+    "E02,MOVE,SCOPE,LAB_A,LAB_B,4\n"
+    "E04,RECEIVE,METER,,LAB_A,2\n";
+
+const std::string example_report =
+    "{\n"
+    "  \"applied\": 4,\n"
+    "  \"duplicates\": 1,\n"
+    "  \"total_units\": 5,\n"
+    "  \"stock\": [\n"
+    "    {\"warehouse\": \"LAB_A\", \"sku\": \"METER\", \"qty\": 2},\n"
+    "    {\"warehouse\": \"LAB_A\", \"sku\": \"SCOPE\", \"qty\": 2},\n"
+    "    {\"warehouse\": \"LAB_B\", \"sku\": \"SCOPE\", \"qty\": 1}\n"
+    "  ]\n"
+    "}\n";
+
+void renders_example_report() {
+    const std::string json = inventory::render_json(replay_text(example_journal, 10));
+    require(json == example_report, "unexpected JSON:\n" + json);
+}
+
+void renders_empty_report() {
+    const std::string json = inventory::render_json(replay_text(header, 10));
+    require(json == "{\n  \"applied\": 0,\n  \"duplicates\": 0,\n  \"total_units\": 0,\n  \"stock\": []\n}\n",
+            "unexpected JSON:\n" + json);
+}
+
+void json_is_deterministic() {
+    const std::string journal = header
+                                + "E1,RECEIVE,SCOPE,,LAB_B,1000000000\n"
+                                  "E2,RECEIVE,METER,,LAB_A,1000000000\n"
+                                  "E3,RECEIVE,SCOPE,,LAB_A,1000000000\n";
+    const std::string first = inventory::render_json(replay_text(journal, 1000000000));
+    const std::string second = inventory::render_json(replay_text(journal, 1000000000));
+    require(first == second, "same journal should give the same bytes");
+    require_contains(first, "\"total_units\": 3000000000,");
+    require(first.find("LAB_A\", \"sku\": \"METER") < first.find("LAB_A\", \"sku\": \"SCOPE")
+                && first.find("LAB_A\", \"sku\": \"SCOPE") < first.find("LAB_B"),
+            "stock should stay sorted in JSON");
+}
+
+void json_escapes_strings() {
+    inventory::Report report;
+    report.applied = 1;
+    report.total_units = 1;
+    report.stock.push_back({"A\"B", "C\\D\n", 1});
+    require_contains(inventory::render_json(report),
+                     "{\"warehouse\": \"A\\\"B\", \"sku\": \"C\\\\D\\u000a\", \"qty\": 1}");
+}
+
 }  // namespace
 
 int main() {
@@ -456,6 +510,10 @@ int main() {
         {"format is checked before repeat", format_is_checked_before_repeat},
         {"same fields with a new ID apply again", same_fields_with_new_id_apply_again},
         {"total of three billions fits in 64 bits", total_goes_beyond_32_bits},
+        {"example report matches expected.json", renders_example_report},
+        {"empty report has an empty stock list", renders_empty_report},
+        {"JSON bytes are deterministic", json_is_deterministic},
+        {"JSON strings are escaped", json_escapes_strings},
     };
     int failed = 0;
     for (const auto& test : tests) {

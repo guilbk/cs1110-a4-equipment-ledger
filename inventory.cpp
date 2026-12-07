@@ -326,6 +326,26 @@ void apply_event(StockMap& stock, const Event& event, std::int64_t max_stock, st
     }
 }
 
+std::string json_string(const std::string& text) {
+    static const char hex[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (byte < 0x20) {
+            out += "\\u00";
+            out += hex[byte >> 4];
+            out += hex[byte & 0x0F];
+        } else {
+            out += c;
+        }
+    }
+    out += '"';
+    return out;
+}
+
 }  // namespace
 
 Config read_config(std::istream& input) {
@@ -381,8 +401,25 @@ Report replay(std::istream& csv, const Config& config) {
     return report;
 }
 
-std::string render_json(const Report&) {
-    throw std::runtime_error("render_json is not implemented");
+std::string render_json(const Report& report) {
+    std::string json = "{\n";
+    json += "  \"applied\": " + std::to_string(report.applied) + ",\n";
+    json += "  \"duplicates\": " + std::to_string(report.duplicates) + ",\n";
+    json += "  \"total_units\": " + std::to_string(report.total_units) + ",\n";
+    if (report.stock.empty()) {
+        json += "  \"stock\": []\n";
+    } else {
+        json += "  \"stock\": [\n";
+        for (std::size_t i = 0; i < report.stock.size(); ++i) {
+            const StockEntry& entry = report.stock[i];
+            json += "    {\"warehouse\": " + json_string(entry.warehouse) + ", \"sku\": "
+                    + json_string(entry.sku) + ", \"qty\": " + std::to_string(entry.qty) + "}";
+            json += i + 1 < report.stock.size() ? ",\n" : "\n";
+        }
+        json += "  ]\n";
+    }
+    json += "}\n";
+    return json;
 }
 
 int run_with_publisher(const std::filesystem::path&,
