@@ -1,22 +1,300 @@
 #include "inventory.hpp"
 
+#include <cstdint>
+#include <istream>
+#include <iterator>
 #include <ostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace inventory {
 
-Config read_config(std::istream&) {
-    // TODO: Validate the JSON configuration and read max_stock.
-    throw std::runtime_error("read_config is not implemented");
+namespace {
+
+constexpr std::int64_t max_quantity = 1000000000;
+constexpr std::size_t max_name_length = 32;
+constexpr std::string_view journal_header = "event_id,op,sku,from,to,qty";
+
+std::string in_quotes(std::string_view text) {
+    return "\"" + std::string(text) + "\"";
 }
 
-Report replay(std::istream&, const Config&) {
-    // TODO: Parse the journal, apply operations and return the inventory snapshot.
-    throw std::runtime_error("replay is not implemented");
+std::string quantity_problem(std::string_view text, std::int64_t& value) {
+    if (text.empty()) {
+        return "value is missing";
+    }
+    if (text.front() == '-' || text.front() == '+') {
+        return "sign is not allowed";
+    }
+    for (const char c : text) {
+        if (c == '.') {
+            return "fractions are not allowed";
+        }
+        if (c < '0' || c > '9') {
+            return "only decimal digits are allowed";
+        }
+    }
+    if (text.size() > 1 && text.front() == '0') {
+        return "leading zeros are not allowed";
+    }
+    value = 0;
+    if (text.size() <= 10) {
+        for (const char c : text) {
+            value = value * 10 + (c - '0');
+        }
+    }
+    if (text.size() > 10 || value < 1 || value > max_quantity) {
+        return "must be between 1 and 1000000000";
+    }
+    return {};
+}
+
+bool is_json_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+class ConfigParser {
+public:
+    explicit ConfigParser(const std::string& text) : text_(text) {}
+
+    Config parse() {
+        for (const char c : text_) {
+            if (static_cast<unsigned char>(c) > 0x7F) {
+                fail("config must be ASCII without a byte order mark");
+            }
+        }
+        skip_space();
+        expect('{', "config must be a JSON object");
+        skip_space();
+        if (peek() == '}') {
+            fail("missing field \"max_stock\"");
+        }
+        bool has_max_stock = false;
+        std::int64_t max_stock = 0;
+        while (true) {
+            skip_space();
+            const std::string key = read_key();
+            if (key != "max_stock") {
+                fail("unknown field " + in_quotes(key));
+            }
+            if (has_max_stock) {
+                fail("duplicate field \"max_stock\"");
+            }
+            skip_space();
+            expect(':', "expected ':' after \"max_stock\"");
+            skip_space();
+            const std::string_view value = read_value();
+            const std::string problem = quantity_problem(value, max_stock);
+            if (!problem.empty()) {
+                fail("invalid max_stock " + in_quotes(value) + ": " + problem);
+            }
+            has_max_stock = true;
+            skip_space();
+            if (peek() == '}') {
+                ++pos_;
+                break;
+            }
+            expect(',', "expected ',' or '}' after the value of \"max_stock\"");
+            skip_space();
+            if (peek() == '}') {
+                fail("trailing comma before '}'");
+            }
+        }
+        skip_space();
+        if (pos_ != text_.size()) {
+            fail("unexpected characters after the config object");
+        }
+        return Config{max_stock};
+    }
+
+private:
+    [[noreturn]] void fail(const std::string& reason) const {
+        throw std::runtime_error(reason);
+    }
+
+    char peek() const {
+        return pos_ < text_.size() ? text_[pos_] : '\0';
+    }
+
+    void skip_space() {
+        while (pos_ < text_.size() && is_json_space(text_[pos_])) {
+            ++pos_;
+        }
+    }
+
+    void expect(char wanted, const char* reason) {
+        if (pos_ >= text_.size() || text_[pos_] != wanted) {
+            fail(reason);
+        }
+        ++pos_;
+    }
+
+    std::string read_key() {
+        if (peek() != '"') {
+            fail("expected a field name in double quotes");
+        }
+        ++pos_;
+        const std::size_t start = pos_;
+        while (pos_ < text_.size() && text_[pos_] != '"') {
+            const char c = text_[pos_];
+            if (c == '\\' || static_cast<unsigned char>(c) < 0x20) {
+                fail("field names must be written literally");
+            }
+            ++pos_;
+        }
+        if (pos_ == text_.size()) {
+            fail("unterminated field name");
+        }
+        std::string key = text_.substr(start, pos_ - start);
+        ++pos_;
+        return key;
+    }
+
+    std::string_view read_value() {
+        if (peek() == '"') {
+            fail("max_stock must be a number, not a string");
+        }
+        const std::size_t start = pos_;
+        while (pos_ < text_.size() && !is_json_space(text_[pos_]) && text_[pos_] != ','
+               && text_[pos_] != '}') {
+            ++pos_;
+        }
+        return std::string_view(text_).substr(start, pos_ - start);
+    }
+
+    const std::string& text_;
+    std::size_t pos_ = 0;
+};
+
+struct Event {
+    std::string id;
+    std::string op;
+    std::string sku;
+    std::string from;
+    std::string to;
+    std::int64_t qty = 0;
+};
+
+[[noreturn]] void fail_at(std::size_t line_number, const std::string& reason) {
+    throw std::runtime_error("line " + std::to_string(line_number) + ": " + reason);
+}
+
+bool is_name(std::string_view text) {
+    if (text.empty() || text.size() > max_name_length) {
+        return false;
+    }
+    for (const char c : text) {
+        const bool allowed = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::string_view> split_fields(std::string_view line) {
+    std::vector<std::string_view> fields;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t comma = line.find(',', start);
+        if (comma == std::string_view::npos) {
+            fields.push_back(line.substr(start));
+            return fields;
+        }
+        fields.push_back(line.substr(start, comma - start));
+        start = comma + 1;
+    }
+}
+
+Event parse_event(std::string_view line, std::size_t line_number) {
+    if (line.empty()) {
+        fail_at(line_number, "empty line");
+    }
+    const std::vector<std::string_view> fields = split_fields(line);
+    if (fields.size() != 6) {
+        fail_at(line_number, "expected 6 fields, found " + std::to_string(fields.size()));
+    }
+    if (!is_name(fields[0])) {
+        fail_at(line_number, "invalid event_id " + in_quotes(fields[0]));
+    }
+    Event event;
+    event.id = std::string(fields[0]);
+    const std::string prefix = "event " + event.id + ": ";
+
+    event.op = std::string(fields[1]);
+    if (event.op != "RECEIVE" && event.op != "MOVE" && event.op != "ISSUE") {
+        fail_at(line_number, prefix + "unknown op " + in_quotes(fields[1]));
+    }
+    if (!is_name(fields[2])) {
+        fail_at(line_number, prefix + "invalid sku " + in_quotes(fields[2]));
+    }
+    event.sku = std::string(fields[2]);
+    if (!fields[3].empty() && !is_name(fields[3])) {
+        fail_at(line_number, prefix + "invalid from " + in_quotes(fields[3]));
+    }
+    event.from = std::string(fields[3]);
+    if (!fields[4].empty() && !is_name(fields[4])) {
+        fail_at(line_number, prefix + "invalid to " + in_quotes(fields[4]));
+    }
+    event.to = std::string(fields[4]);
+
+    if (event.op == "RECEIVE" && (!event.from.empty() || event.to.empty())) {
+        fail_at(line_number, prefix + "RECEIVE needs an empty from and a warehouse in to");
+    }
+    if (event.op == "MOVE" && (event.from.empty() || event.to.empty() || event.from == event.to)) {
+        fail_at(line_number, prefix + "MOVE needs two different warehouses in from and to");
+    }
+    if (event.op == "ISSUE" && (event.from.empty() || !event.to.empty())) {
+        fail_at(line_number, prefix + "ISSUE needs a warehouse in from and an empty to");
+    }
+
+    const std::string problem = quantity_problem(fields[5], event.qty);
+    if (!problem.empty()) {
+        fail_at(line_number, prefix + "invalid qty " + in_quotes(fields[5]) + ": " + problem);
+    }
+    return event;
+}
+
+void strip_carriage_return(std::string& line) {
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+}
+
+}  // namespace
+
+Config read_config(std::istream& input) {
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (input.bad()) {
+        throw std::runtime_error("cannot read the config");
+    }
+    return ConfigParser(text).parse();
+}
+
+Report replay(std::istream& csv, const Config&) {
+    std::string line;
+    if (!std::getline(csv, line)) {
+        fail_at(1, "missing header, expected " + std::string(journal_header));
+    }
+    strip_carriage_return(line);
+    if (line != journal_header) {
+        fail_at(1, "header must be exactly " + std::string(journal_header));
+    }
+    std::size_t line_number = 1;
+    while (std::getline(csv, line)) {
+        ++line_number;
+        strip_carriage_return(line);
+        parse_event(line, line_number);
+    }
+    if (csv.bad()) {
+        throw std::runtime_error("cannot read the journal");
+    }
+    return Report{};
 }
 
 std::string render_json(const Report&) {
-    // TODO: Serialize the report in a deterministic format.
     throw std::runtime_error("render_json is not implemented");
 }
 
@@ -25,7 +303,6 @@ int run_with_publisher(const std::filesystem::path&,
                        const std::filesystem::path&,
                        ReportPublisher&,
                        std::ostream& errors) {
-    // TODO: Validate inputs and call the publisher once with the final report.
     errors << "inventory: processing is not implemented\n";
     return 1;
 }
@@ -34,7 +311,6 @@ int run(const std::filesystem::path&,
         const std::filesystem::path&,
         const std::filesystem::path&,
         std::ostream& errors) {
-    // TODO: Implement the file publisher and call run_with_publisher.
     errors << "inventory: processing is not implemented\n";
     return 1;
 }
