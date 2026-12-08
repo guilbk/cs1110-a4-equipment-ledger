@@ -1,5 +1,6 @@
 #include "inventory.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace {
 
@@ -509,6 +511,10 @@ public:
         return path_ / name;
     }
 
+    const fs::path& path() const {
+        return path_;
+    }
+
 private:
     fs::path path_;
 };
@@ -602,6 +608,144 @@ void publisher_failure_is_reported() {
     require_contains(errors.str(), path_text(dir / "report.json") + ": disk is full");
 }
 
+std::string read_file(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    require(static_cast<bool>(input), "cannot read " + path_text(path));
+    return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+}
+
+std::string file_names(const fs::path& dir) {
+    std::vector<std::string> names;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        names.push_back(path_text(entry.path().filename()));
+    }
+    std::sort(names.begin(), names.end());
+    std::string joined;
+    for (const auto& name : names) {
+        joined += name + " ";
+    }
+    return joined;
+}
+
+struct RunResult {
+    int code;
+    std::string errors;
+};
+
+RunResult run_files(const TempDir& dir, const char* report_name = "report.json") {
+    std::ostringstream errors;
+    const int code = inventory::run(dir / "config.json", dir / "events.csv", dir / report_name, errors);
+    return {code, errors.str()};
+}
+
+void replaces_old_report() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal);
+    write_file(dir / "report.json", "{\"applied\": 99}\n");
+    const RunResult result = run_files(dir);
+    require(result.code == 0, "expected exit code 0, diagnostics: " + result.errors);
+    require(read_file(dir / "report.json") == example_report, "old report should be replaced");
+    require(file_names(dir.path()) == "config.json events.csv report.json ",
+            "unexpected files left: " + file_names(dir.path()));
+}
+
+void creates_report_from_crlf_inputs() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\r\n");
+    std::string journal;
+    for (const char c : example_journal) {
+        journal += c == '\n' ? std::string("\r\n") : std::string(1, c);
+    }
+    write_file(dir / "events.csv", journal);
+    const RunResult result = run_files(dir);
+    require(result.code == 0, "expected exit code 0, diagnostics: " + result.errors);
+    require(read_file(dir / "report.json") == example_report, "unexpected report");
+}
+
+void missing_input_file_is_reported() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    const RunResult no_events = run_files(dir);
+    require(no_events.code == 1, "expected exit code 1 for a missing journal");
+    require_contains(no_events.errors, path_text(dir / "events.csv") + ": cannot open");
+    require(!fs::exists(dir / "report.json"), "report must not be created");
+
+    fs::remove(dir / "config.json");
+    write_file(dir / "events.csv", example_journal);
+    write_file(dir / "report.json", "old\n");
+    const RunResult no_config = run_files(dir);
+    require(no_config.code == 1, "expected exit code 1 for a missing config");
+    require_contains(no_config.errors, path_text(dir / "config.json") + ": cannot open");
+    require(read_file(dir / "report.json") == "old\n", "old report must stay unchanged");
+}
+
+void error_in_last_line_keeps_old_report() {
+    TempDir dir;
+    const std::string old_report = "{\"applied\": 99}\r\n\t\"kept\" \xC2\xA0" "bytes";
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal + "E05,MOVE,SCOPE,LAB_A,LAB_B,9");
+    write_file(dir / "report.json", old_report);
+    const RunResult result = run_files(dir);
+    require(result.code == 1, "expected exit code 1");
+    require_contains(result.errors, path_text(dir / "events.csv") + ": line 7: event E05");
+    require(read_file(dir / "report.json") == old_report, "old report must stay byte-identical");
+    require(file_names(dir.path()) == "config.json events.csv report.json ",
+            "unexpected files left: " + file_names(dir.path()));
+}
+
+void error_in_last_line_creates_no_report() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal + "E05,RECEIVE,SCOPE,,LAB_A,x\n");
+    const RunResult result = run_files(dir);
+    require(result.code == 1, "expected exit code 1");
+    require_contains(result.errors, "line 7: event E05: invalid qty");
+    require(file_names(dir.path()) == "config.json events.csv ",
+            "unexpected files left: " + file_names(dir.path()));
+}
+
+void failed_rename_cleans_up() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal);
+    fs::create_directory(dir / "report.json");
+    write_file(dir / "report.json" / "inside.txt", "keep me\n");
+    const RunResult result = run_files(dir);
+    require(result.code == 1, "expected exit code 1 when the report path is a directory");
+    require_contains(result.errors, path_text(dir / "report.json") + ": ");
+    require(read_file(dir / "report.json" / "inside.txt") == "keep me\n", "directory must stay intact");
+    require(file_names(dir.path()) == "config.json events.csv report.json ",
+            "temporary file must be removed: " + file_names(dir.path()));
+}
+
+void missing_report_directory_is_reported() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal);
+    const RunResult result = run_files(dir, "no_such_dir/report.json");
+    require(result.code == 1, "expected exit code 1");
+    require_contains(result.errors, "cannot create temporary file");
+    require(!fs::exists(dir / "no_such_dir"), "directory must not be created");
+}
+
+void handles_fifty_thousand_events() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 1000000000}\n");
+    std::string journal = header;
+    for (int i = 0; i < 50000; ++i) {
+        const std::string id = "E" + std::to_string(i);
+        const std::string sku = "SKU_" + std::to_string((i / 2) % 100);
+        journal += i % 2 == 0 ? id + ",RECEIVE," + sku + ",,LAB_A,3\n" : id + ",MOVE," + sku + ",LAB_A,LAB_B,1\n";
+    }
+    write_file(dir / "events.csv", journal);
+    const RunResult result = run_files(dir);
+    require(result.code == 0, "expected exit code 0, diagnostics: " + result.errors);
+    const std::string report = read_file(dir / "report.json");
+    require_contains(report, "\"applied\": 50000,");
+    require_contains(report, "\"total_units\": 75000,");
+}
+
 }  // namespace
 
 int main() {
@@ -644,6 +788,14 @@ int main() {
         {"publisher not called for a bad journal", publisher_not_called_for_bad_journal},
         {"publisher not called for a bad config", publisher_not_called_for_bad_config},
         {"publisher failure gives exit 1 and a diagnostic", publisher_failure_is_reported},
+        {"file: old report is replaced", replaces_old_report},
+        {"file: CRLF inputs give the same report", creates_report_from_crlf_inputs},
+        {"file: missing input is reported", missing_input_file_is_reported},
+        {"file: error in last line keeps old report", error_in_last_line_keeps_old_report},
+        {"file: error in last line creates no report", error_in_last_line_creates_no_report},
+        {"file: failed rename removes temporary file", failed_rename_cleans_up},
+        {"file: missing report directory is reported", missing_report_directory_is_reported},
+        {"file: 50000 events", handles_fifty_thousand_events},
     };
     int failed = 0;
     for (const auto& test : tests) {
