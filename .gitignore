@@ -2,4 +2,8 @@
 *.obj
 *.pdb
 *.ilk
+*.o
+/inventory
+/tests
+*.tmp-*
 report.json

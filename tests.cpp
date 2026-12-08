@@ -746,6 +746,42 @@ void handles_fifty_thousand_events() {
     require_contains(report, "\"total_units\": 75000,");
 }
 
+void bare_carriage_return_is_not_a_line_end() {
+    require_contains(replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,1\r", 5),
+                     "line 2: event E1: invalid qty \"1\\x0d\"");
+    require_contains(replay_error("event_id,op,sku,from,to,qty\r", 5), "line 1");
+    const auto report = replay_text("event_id,op,sku,from,to,qty\r\nE1,RECEIVE,SCOPE,,LAB_A,1", 5);
+    require(report.applied == 1, "CRLF journal without a final newline should be valid");
+}
+
+void diagnostics_escape_control_bytes() {
+    require_contains(replay_error(header + "E1,RECEIVE,SCOPE,,LAB_A,1\t\n", 5), "invalid qty \"1\\x09\"");
+}
+
+void directory_as_input_is_reported() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    fs::create_directory(dir / "events.csv");
+    const RunResult result = run_files(dir);
+    require(result.code == 1, "expected exit code 1 for a directory instead of a journal");
+    require_contains(result.errors, path_text(dir / "events.csv") + ": is a directory");
+    require(!fs::exists(dir / "report.json"), "report must not be created");
+}
+
+void foreign_temporary_file_is_left_alone() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal);
+    write_file(dir / "report.json.tmp-foreign", "not mine\n");
+    require(run_files(dir).code == 0, "expected a successful run");
+    write_file(dir / "events.csv", example_journal + "E05,ISSUE,METER,LAB_A,,3\n");
+    require(run_files(dir).code == 1, "expected a failed run");
+    require(read_file(dir / "report.json.tmp-foreign") == "not mine\n", "foreign file must stay untouched");
+    require(read_file(dir / "report.json") == example_report, "report from the first run must stay");
+    require(file_names(dir.path()) == "config.json events.csv report.json report.json.tmp-foreign ",
+            "unexpected files: " + file_names(dir.path()));
+}
+
 }  // namespace
 
 int main() {
@@ -796,6 +832,10 @@ int main() {
         {"file: failed rename removes temporary file", failed_rename_cleans_up},
         {"file: missing report directory is reported", missing_report_directory_is_reported},
         {"file: 50000 events", handles_fifty_thousand_events},
+        {"bare CR without LF is not a line end", bare_carriage_return_is_not_a_line_end},
+        {"diagnostics escape control bytes", diagnostics_escape_control_bytes},
+        {"file: directory as input is reported", directory_as_input_is_reported},
+        {"file: foreign temporary file is left alone", foreign_temporary_file_is_left_alone},
     };
     int failed = 0;
     for (const auto& test : tests) {

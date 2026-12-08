@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <exception>
 #include <fstream>
+#include <initializer_list>
 #include <istream>
 #include <iterator>
 #include <map>
@@ -25,7 +26,20 @@ constexpr std::size_t max_name_length = 32;
 constexpr std::string_view journal_header = "event_id,op,sku,from,to,qty";
 
 std::string in_quotes(std::string_view text) {
-    return "\"" + std::string(text) + "\"";
+    static const char hex[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte >= 0x7F) {
+            out += "\\x";
+            out += hex[byte >> 4];
+            out += hex[byte & 0x0F];
+        } else {
+            out += c;
+        }
+    }
+    out += '"';
+    return out;
 }
 
 std::string quantity_problem(std::string_view text, std::int64_t& value) {
@@ -264,10 +278,15 @@ Event parse_event(std::string_view line, std::size_t line_number) {
     return event;
 }
 
-void strip_carriage_return(std::string& line) {
-    if (!line.empty() && line.back() == '\r') {
+bool read_line(std::istream& input, std::string& line) {
+    if (!std::getline(input, line)) {
+        return false;
+    }
+    const bool ended_with_newline = !input.eof();
+    if (ended_with_newline && !line.empty() && line.back() == '\r') {
         line.pop_back();
     }
+    return true;
 }
 
 struct SeenEvent {
@@ -426,10 +445,9 @@ Config read_config(std::istream& input) {
 
 Report replay(std::istream& csv, const Config& config) {
     std::string line;
-    if (!std::getline(csv, line)) {
+    if (!read_line(csv, line)) {
         fail_at(1, "missing header, expected " + std::string(journal_header));
     }
-    strip_carriage_return(line);
     if (line != journal_header) {
         fail_at(1, "header must be exactly " + std::string(journal_header));
     }
@@ -437,9 +455,8 @@ Report replay(std::istream& csv, const Config& config) {
     std::unordered_map<std::string, SeenEvent> seen;
     Report report;
     std::size_t line_number = 1;
-    while (std::getline(csv, line)) {
+    while (read_line(csv, line)) {
         ++line_number;
-        strip_carriage_return(line);
         Event event = parse_event(line, line_number);
         const auto previous = seen.find(event.id);
         if (previous != seen.end()) {
@@ -495,6 +512,12 @@ int run_with_publisher(const std::filesystem::path& config_path,
                        const std::filesystem::path& report_path,
                        ReportPublisher& publisher,
                        std::ostream& errors) {
+    for (const auto* input_path : {&config_path, &events_path}) {
+        std::error_code ignored;
+        if (std::filesystem::is_directory(*input_path, ignored)) {
+            return report_failure(errors, *input_path, "is a directory, not a file");
+        }
+    }
     Config config{};
     {
         std::ifstream input(config_path, std::ios::binary);
