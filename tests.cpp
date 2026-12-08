@@ -2,10 +2,16 @@
 
 #include <cstdint>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 
 namespace {
 
@@ -476,6 +482,126 @@ void json_escapes_strings() {
                      "{\"warehouse\": \"A\\\"B\", \"sku\": \"C\\\\D\\u000a\", \"qty\": 1}");
 }
 
+namespace fs = std::filesystem;
+
+class TempDir {
+public:
+    TempDir() {
+        std::random_device device;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            path_ = fs::temp_directory_path() / ("inventory-tests-" + std::to_string(device()));
+            if (fs::create_directory(path_)) {
+                return;
+            }
+        }
+        throw std::runtime_error("cannot create a temporary directory");
+    }
+
+    ~TempDir() {
+        std::error_code ignored;
+        fs::remove_all(path_, ignored);
+    }
+
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+
+    fs::path operator/(const char* name) const {
+        return path_ / name;
+    }
+
+private:
+    fs::path path_;
+};
+
+std::string path_text(const fs::path& path) {
+    const auto text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+void write_file(const fs::path& path, const std::string& content) {
+    std::ofstream output(path, std::ios::binary);
+    output << content;
+    output.close();
+    require(!output.fail(), "cannot write " + path_text(path));
+}
+
+class RecordingPublisher : public inventory::ReportPublisher {
+public:
+    void publish(const fs::path& destination, std::string_view json) override {
+        ++calls;
+        last_destination = destination;
+        last_json = std::string(json);
+    }
+
+    int calls = 0;
+    fs::path last_destination;
+    std::string last_json;
+};
+
+class FailingPublisher : public inventory::ReportPublisher {
+public:
+    void publish(const fs::path&, std::string_view) override {
+        ++calls;
+        throw std::runtime_error("disk is full");
+    }
+
+    int calls = 0;
+};
+
+void publisher_called_once_for_valid_journal() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal);
+    RecordingPublisher publisher;
+    std::ostringstream errors;
+    const int code = inventory::run_with_publisher(dir / "config.json", dir / "events.csv",
+                                                   dir / "report.json", publisher, errors);
+    require(code == 0, "expected exit code 0, diagnostics: " + errors.str());
+    require(errors.str().empty(), "expected no diagnostics, got " + errors.str());
+    require(publisher.calls == 1, "publisher should be called exactly once");
+    require(publisher.last_destination == dir / "report.json", "publisher got a wrong destination");
+    require(publisher.last_json == example_report, "publisher got unexpected JSON:\n" + publisher.last_json);
+}
+
+void publisher_not_called_for_bad_journal() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal + "E05,ISSUE,METER,LAB_A,,3\n");
+    RecordingPublisher publisher;
+    std::ostringstream errors;
+    const int code = inventory::run_with_publisher(dir / "config.json", dir / "events.csv",
+                                                   dir / "report.json", publisher, errors);
+    require(code == 1, "expected exit code 1");
+    require(publisher.calls == 0, "publisher must not be called for a bad journal");
+    require_contains(errors.str(), path_text(dir / "events.csv") + ": line 7: event E05");
+}
+
+void publisher_not_called_for_bad_config() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10, \"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal);
+    RecordingPublisher publisher;
+    std::ostringstream errors;
+    const int code = inventory::run_with_publisher(dir / "config.json", dir / "events.csv",
+                                                   dir / "report.json", publisher, errors);
+    require(code == 1, "expected exit code 1");
+    require(publisher.calls == 0, "publisher must not be called for a bad config");
+    require_contains(errors.str(), path_text(dir / "config.json") + ": duplicate field");
+}
+
+void publisher_failure_is_reported() {
+    TempDir dir;
+    write_file(dir / "config.json", "{\"max_stock\": 10}\n");
+    write_file(dir / "events.csv", example_journal);
+    FailingPublisher publisher;
+    std::ostringstream errors;
+    const int code = inventory::run_with_publisher(dir / "config.json", dir / "events.csv",
+                                                   dir / "report.json", publisher, errors);
+    require(code == 1, "expected exit code 1 when publishing fails");
+    require(publisher.calls == 1, "publisher should be tried once");
+    require_contains(errors.str(), path_text(dir / "report.json") + ": disk is full");
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +640,10 @@ int main() {
         {"empty report has an empty stock list", renders_empty_report},
         {"JSON bytes are deterministic", json_is_deterministic},
         {"JSON strings are escaped", json_escapes_strings},
+        {"publisher called once for a valid journal", publisher_called_once_for_valid_journal},
+        {"publisher not called for a bad journal", publisher_not_called_for_bad_journal},
+        {"publisher not called for a bad config", publisher_not_called_for_bad_config},
+        {"publisher failure gives exit 1 and a diagnostic", publisher_failure_is_reported},
     };
     int failed = 0;
     for (const auto& test : tests) {

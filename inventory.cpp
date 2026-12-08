@@ -1,13 +1,17 @@
 #include "inventory.hpp"
 
 #include <cstdint>
+#include <exception>
+#include <fstream>
 #include <istream>
 #include <iterator>
 #include <map>
 #include <ostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -346,6 +350,70 @@ std::string json_string(const std::string& text) {
     return out;
 }
 
+std::string display(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+int report_failure(std::ostream& errors, const std::filesystem::path& path, const std::string& reason) {
+    errors << display(path) << ": " << reason << '\n';
+    return 1;
+}
+
+void remove_quietly(const std::filesystem::path& path) {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+std::string random_suffix() {
+    static const char digits[] = "0123456789abcdef";
+    std::random_device device;
+    std::string suffix;
+    for (int part = 0; part < 2; ++part) {
+        std::uint32_t value = device();
+        for (int i = 0; i < 8; ++i) {
+            suffix += digits[value & 0x0F];
+            value >>= 4;
+        }
+    }
+    return suffix;
+}
+
+std::filesystem::path unused_temporary_path(const std::filesystem::path& destination) {
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        std::filesystem::path candidate = destination;
+        candidate += ".tmp-" + random_suffix();
+        std::error_code error;
+        if (!std::filesystem::exists(candidate, error) && !error) {
+            return candidate;
+        }
+    }
+    throw std::runtime_error("cannot choose a name for the temporary file");
+}
+
+class FilePublisher final : public ReportPublisher {
+public:
+    void publish(const std::filesystem::path& destination, std::string_view json) override {
+        const std::filesystem::path temporary = unused_temporary_path(destination);
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("cannot create temporary file " + display(temporary));
+        }
+        output.write(json.data(), static_cast<std::streamsize>(json.size()));
+        output.close();
+        if (!output) {
+            remove_quietly(temporary);
+            throw std::runtime_error("cannot write temporary file " + display(temporary));
+        }
+        std::error_code error;
+        std::filesystem::rename(temporary, destination, error);
+        if (error) {
+            remove_quietly(temporary);
+            throw std::runtime_error("cannot replace the report: " + error.message());
+        }
+    }
+};
+
 }  // namespace
 
 Config read_config(std::istream& input) {
@@ -422,21 +490,49 @@ std::string render_json(const Report& report) {
     return json;
 }
 
-int run_with_publisher(const std::filesystem::path&,
-                       const std::filesystem::path&,
-                       const std::filesystem::path&,
-                       ReportPublisher&,
+int run_with_publisher(const std::filesystem::path& config_path,
+                       const std::filesystem::path& events_path,
+                       const std::filesystem::path& report_path,
+                       ReportPublisher& publisher,
                        std::ostream& errors) {
-    errors << "inventory: processing is not implemented\n";
-    return 1;
+    Config config{};
+    {
+        std::ifstream input(config_path, std::ios::binary);
+        if (!input) {
+            return report_failure(errors, config_path, "cannot open the file for reading");
+        }
+        try {
+            config = read_config(input);
+        } catch (const std::exception& error) {
+            return report_failure(errors, config_path, error.what());
+        }
+    }
+    std::string json;
+    {
+        std::ifstream input(events_path, std::ios::binary);
+        if (!input) {
+            return report_failure(errors, events_path, "cannot open the file for reading");
+        }
+        try {
+            json = render_json(replay(input, config));
+        } catch (const std::exception& error) {
+            return report_failure(errors, events_path, error.what());
+        }
+    }
+    try {
+        publisher.publish(report_path, json);
+    } catch (const std::exception& error) {
+        return report_failure(errors, report_path, error.what());
+    }
+    return 0;
 }
 
-int run(const std::filesystem::path&,
-        const std::filesystem::path&,
-        const std::filesystem::path&,
+int run(const std::filesystem::path& config_path,
+        const std::filesystem::path& events_path,
+        const std::filesystem::path& report_path,
         std::ostream& errors) {
-    errors << "inventory: processing is not implemented\n";
-    return 1;
+    FilePublisher publisher;
+    return run_with_publisher(config_path, events_path, report_path, publisher, errors);
 }
 
 }  // namespace inventory
